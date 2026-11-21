@@ -3648,6 +3648,15 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
       assert.equal(lines[at + 1], otherwise, `the ${name} prompt says the verdict is otherwise SHIP, right after the NO-SHIP rule`);
       assert.equal(lines.filter((l) => l === otherwise).length, 1, `once in the ${name} prompt`);
     }
+    // A branch review that cannot read its range still ends NO-SHIP (its
+    // step 1): the branch prompt says so right after the otherwise line, so
+    // "an incomplete pass ... never as NO-SHIP" cannot be read as covering
+    // a range never read. The automatic review has no range to read.
+    const unread = "   - The one exception: a range you could not read at all ends NO-SHIP, as step 1 says.";
+    const branchLines = branchPrompt.split("\n");
+    assert.equal(branchLines[branchLines.indexOf(otherwise) + 1], unread, "the branch prompt keeps the unread-range NO-SHIP right after the otherwise line");
+    assert.ok(branchPrompt.includes("report 'not run: cannot read the range' with the error and end with NO-SHIP, never SHIP"), "and its step 1 still says it");
+    assert.ok(!autoPrompt.includes(unread), "the automatic prompt has no range to read");
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

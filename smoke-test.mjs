@@ -3587,4 +3587,71 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
   }
 }
 
+// 42. A verdict is SHIP unless the rule makes it NO-SHIP (backlog B33, the
+//     owner's yes of 2026-11-21: "Yes, make that the rule"). The rule said
+//     only when NO-SHIP is required, so a NO-SHIP "by judgement" broke no
+//     line of it: E1 on c751 called its NO-SHIP the rule's default for an
+//     incomplete diagnostics pass, c759 wrote NO-SHIP with SHIP "also
+//     defensible", c819 wrote a bare NO-SHIP beside a cut pass and then
+//     corrected itself. Both prompts now say the verdict is otherwise SHIP,
+//     on the line right after the NO-SHIP rule.
+{
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const scratch = path.join(os.tmpdir(), "opencode", "reviewer-test");
+  fs.mkdirSync(scratch, { recursive: true });
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "otherwise-")));
+  let hooks;
+  try {
+    const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "user.email", "smoke@example.invalid");
+    git("config", "user.name", "smoke");
+    fs.writeFileSync(path.join(repo, "a.js"), "export const a = 1;\n");
+    git("add", "a.js");
+    git("commit", "-q", "-m", "base");
+    git("branch", "base-x");
+    git("checkout", "-q", "-b", "lane/x");
+    fs.writeFileSync(path.join(repo, "x.js"), "export const x = 2;\n");
+    git("add", "x.js");
+    git("commit", "-q", "-m", "x");
+    const prompts = new Map();
+    const client = {
+      v2: true,
+      tui: { showToast: async () => {} },
+      app: { log: async () => {} },
+      session: {
+        get: async ({ path: p }) => ({ data: { id: p.id } }),
+        create: async () => ({ data: { id: "otherwise-review-1" } }),
+        update: async () => {},
+        abort: async () => {},
+        promptAsync: async ({ path: p, body }) => prompts.set(p.id, body.parts[0].text),
+        messages: async () => [],
+      },
+    };
+    hooks = await plugin({ client, directory: repo, worktree: repo, $: makeShell() }, { idleDebounceMs: 0, updateCheck: false });
+    const started = await hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-otherwise" });
+    assert.ok(started.includes("Branch review started"), started);
+    const branchPrompt = prompts.get("otherwise-review-1") ?? "";
+    const auto = await makeHarness("SHIP", { options: { updateCheck: false } });
+    await auto.turn("parent-otherwise", "edit");
+    const autoPrompt = auto.promptCalls[0]?.text ?? "";
+    auto.hooks.dispose();
+    assert.ok(autoPrompt.includes("<!--adversarial-review-auto-->") && branchPrompt.includes("<!--adversarial-review-auto-->"), "both reviews ran");
+    const noShipRule = "   - If any mechanical gate failed, or any VERIFIED P0/P1 finding survived, the verdict is NO-SHIP. Do NOT fix anything yourself; the findings list above is the fix list.";
+    const otherwise = "   - Otherwise the verdict is SHIP. An incomplete pass, a critic that read part of the change, or your own doubt is written as a not-run line or an unverified P3 finding, never as NO-SHIP.";
+    for (const [name, text] of [["branch", branchPrompt], ["automatic", autoPrompt]]) {
+      const lines = text.split("\n");
+      const at = lines.indexOf(noShipRule);
+      assert.ok(at >= 0, `the ${name} prompt keeps its NO-SHIP rule`);
+      assert.equal(lines[at + 1], otherwise, `the ${name} prompt says the verdict is otherwise SHIP, right after the NO-SHIP rule`);
+      assert.equal(lines.filter((l) => l === otherwise).length, 1, `once in the ${name} prompt`);
+    }
+  } finally {
+    await hooks?.dispose();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 console.log("ALL SMOKE TESTS PASSED");

@@ -3657,6 +3657,13 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     assert.equal(branchLines[branchLines.indexOf(otherwise) + 1], unread, "the branch prompt keeps the unread-range NO-SHIP right after the otherwise line");
     assert.ok(branchPrompt.includes("report 'not run: cannot read the range' with the error and end with NO-SHIP, never SHIP"), "and its step 1 still says it");
     assert.ok(!autoPrompt.includes(unread), "the automatic prompt has no range to read");
+    // The automatic review has its own: a diff it could not read at all
+    // ends NO-SHIP (the critic's round 1 on B33, its P3: the otherwise line
+    // alone would tell such a review to end SHIP).
+    const unreadDiff = "   - The one exception: a diff you could not read at all (`git diff` failed or was denied) ends NO-SHIP.";
+    const autoLines = autoPrompt.split("\n");
+    assert.equal(autoLines[autoLines.indexOf(otherwise) + 1], unreadDiff, "the automatic prompt names the unread diff's NO-SHIP right after the otherwise line");
+    assert.ok(!branchPrompt.includes(unreadDiff), "and the branch prompt keeps its own range exception instead");
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

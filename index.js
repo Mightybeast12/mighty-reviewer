@@ -641,6 +641,7 @@ function buildReviewPrompt(languageHints, projectRules, timeoutMs, scope = null)
     // NO-SHIP is required, so a NO-SHIP by judgement broke no line of it (E1
     // on c751, c759 and c819).
     "   - Otherwise the verdict is SHIP. An incomplete pass, a critic that read part of the change, or your own doubt is written as a not-run line or an unverified P3 finding, never as NO-SHIP.",
+    ...(scope ? ["   - The one exception: a range you could not read at all ends NO-SHIP, as step 1 says."] : []),
     `   - ${PROSE_RULE}`,
     ...(scope
       ? [`   - ${UNRUN_GATE_RULE}`, "   - Write SHIP or NO-SHIP only as the verdict line itself: never start any other line of the report with either word."]

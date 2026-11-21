@@ -161,6 +161,7 @@ import {
   verdictConflict,
   unbackedVerdictNote,
   assistantReport,
+  cutReport,
   formatFindingsDigest,
   formatNoShipSummary,
   METADATA_KEY,
@@ -1015,9 +1016,10 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
   // The review's newest assistant text (its verdict is read from it, as
   // before) and the report to keep (backlog B34): OpenCode writes one
   // assistant message per model step, and a review can close with a short
-  // line after a tool call or a critic's notice (lane c843, 2026-11-21), so
-  // the report runs from the newest assistant message that holds a gates or
-  // findings heading through the newest one.
+  // line after a tool call or a nudge (lane c843, 2026-11-21), so the report
+  // runs from the newest assistant message that holds a gates or findings
+  // heading through the newest one, never back into a round that ended
+  // (internals.js assistantReport).
   async function lastAssistantTurn(reviewSessionID) {
     try {
       const res = await client.session.messages({ path: { id: reviewSessionID } });
@@ -1425,10 +1427,7 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
       .replaceAll(REVIEW_MARKER, "")
       .replaceAll(FEEDBACK_MARKER, "")
       .replaceAll("</review-report>", "");
-    const trimmed =
-      sanitized.length > MAX_FEEDBACK_CHARS
-        ? `${sanitized.slice(0, MAX_FEEDBACK_CHARS)}\n[report truncated]`
-        : sanitized;
+    const trimmed = cutReport(sanitized, MAX_FEEDBACK_CHARS);
     const feedback = [
       FEEDBACK_MARKER,
       "A background adversarial review of your last coding turn returned NO-SHIP. Findings:",
@@ -1467,10 +1466,7 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
       reviewStates.set(parentSessionID, {
         status: "done",
         verdict,
-        report:
-          typeof report === "string" && report.length > MAX_FEEDBACK_CHARS
-            ? `${report.slice(0, MAX_FEEDBACK_CHARS)}\n[report truncated]`
-            : report,
+        report: cutReport(report, MAX_FEEDBACK_CHARS),
         // From the whole report: the stored copy may be cut before a P1.
         verdictNote: unbackedVerdictNote(report, verdict),
         updatedAt: Date.now(),
@@ -1631,8 +1627,9 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
       return `Branch review of ${describeBranchRange(state)} still running (elapsed ${formatElapsed(Date.now() - state.startedAt)}; aborted after ${Math.max(1, Math.round(branchTimeoutMs / 60000))} minutes). Advisory: nothing is blocked or sent back.`;
     }
     const conflict = state.verdict ? verdictConflict(state.report, state.verdict) : null;
-    // A copy cut at MAX_BRANCH_REPORT_CHARS may have lost a P1 past the
-    // cut, so it gives no NO-SHIP note.
+    // A copy cut at MAX_BRANCH_REPORT_CHARS keeps its findings first
+    // (cutReport) but may still have lost a P1 in a findings section longer
+    // than the cut, so it gives no NO-SHIP note.
     const cut = typeof state.report === "string" && state.report.endsWith("\n[report truncated]");
     const unbacked = cut && state.verdict === "NO-SHIP" ? null : unbackedVerdictNote(state.report, state.verdict);
     return [
@@ -1674,10 +1671,7 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
     Object.assign(state, {
       status: "done",
       verdict,
-      report:
-        typeof report === "string" && report.length > MAX_BRANCH_REPORT_CHARS
-          ? `${report.slice(0, MAX_BRANCH_REPORT_CHARS)}\n[report truncated]`
-          : report,
+      report: cutReport(report, MAX_BRANCH_REPORT_CHARS),
       finishedAt: Date.now(),
       timer: null,
     });

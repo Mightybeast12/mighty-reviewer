@@ -21,6 +21,7 @@ import {
   formatTokenCount,
   severityTokens,
   assistantReport,
+  cutReport,
 } from "./internals.js";
 
 // Dual-host entry: OpenCode 1.18.29+ reads `server`, OpenCode 2 reads
@@ -3406,6 +3407,18 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP")), notice, assistant("Waiting for the slop critic.")]);
     assert.equal(prompts.filter((id) => id === `span-review-${n}`).length, 2, "a newest message without a verdict is nudged, whatever an earlier one said");
     assert.ok((await hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-span" })).includes("still running"), "and the review stays running");
+    // The same within one turn: a report with SHIP, then a step that says
+    // it is still checking. The verdict is the newest message's, so none:
+    // nudged, not finished on the report's SHIP. (The nudged review above
+    // is answered first, so a new one can start.)
+    const finish = async () => {
+      transcripts.set(`span-review-${n}`, [prompt, assistant("SHIP")]);
+      await hooks.event({ event: { type: "session.idle", properties: { sessionID: `span-review-${n}` } } });
+    };
+    await finish();
+    await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP"), "PASS"), assistant("Running one more check before the verdict.")]);
+    assert.equal(prompts.filter((id) => id === `span-review-${n}`).length, 2, "a newest step without a verdict is nudged within one turn too");
+    await finish();
 
     // The automatic review reads its report the same way: a NO-SHIP whose P1
     // is in the step before the closing one injects the P1.
@@ -3431,6 +3444,10 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     assert.deepEqual(assistantReport([prompt, assistant("I launched the critics.", "ok"), assistant(closing)]), { newest: closing, report: closing }, "a message with no gates or findings heading does not");
     assert.deepEqual(assistantReport([prompt, assistant(report("x", "SHIP")), assistant("")]), { newest: "", report: report("x", "SHIP") }, "an empty newest message keeps the report and gives no verdict text");
     assert.deepEqual(assistantReport([prompt]), { newest: null, report: null }, "no assistant message, no report");
+    // Two reports in one turn: the span starts at the newer one.
+    const older = report("the older finding", "SHIP");
+    const newerReport = report("the newer finding", "SHIP");
+    assert.deepEqual(assistantReport([prompt, assistant(older, "ok"), assistant(newerReport, "ok"), assistant(closing)]).report, `${newerReport}\n\n${closing}`, "the newest report message starts the span");
     // A heading inside a code fence or a quoted line is a critic's or a
     // file's text, not the review's report (the critic's round 1, P3).
     const fenced = "The risk critic wrote:\n```\n## Findings\n- P1 `a.js:1`: quoted.\n```";
@@ -3461,6 +3478,16 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     const longStatus = await longAuto.hooks.tool.review_status.execute({}, { sessionID: "parent-long" });
     assert.ok(longStatus.includes("the lock is never released") && longStatus.includes("[report truncated]"), `the stored copy keeps it too: ${longStatus.slice(0, 300)}`);
     longAuto.hooks.dispose();
+    // cutReport itself: a report within the cap is returned as it is; with
+    // no findings heading, or the findings already first, it is cut from the
+    // tail as before; a findings heading inside a fence moves nothing.
+    assert.equal(cutReport(longReport, 20000), longReport, "within the cap, unchanged");
+    assert.equal(cutReport(`## Mechanical gates\n${longGates}`, 100), `## Mechanical gates\n${longGates}`.slice(0, 100) + "\n[report truncated]", "no findings heading: the head kept, as before");
+    const findingsFirst = `## Findings\n- P1 \`a.js:3\`: x.\n\n${longGates}`;
+    assert.equal(cutReport(findingsFirst, 200), `${findingsFirst.slice(0, 200)}\n[report truncated]`, "findings already first: cut as before");
+    const fencedLong = `## Mechanical gates\n${longGates}\n\`\`\`\n## Findings\n\`\`\``;
+    assert.ok(cutReport(fencedLong, 100).startsWith("## Mechanical gates"), "a fenced findings heading moves nothing");
+    assert.equal(cutReport(null, 10), null, "a missing report stays missing");
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

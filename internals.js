@@ -67,31 +67,91 @@ export function extractAssistantReport(messages, order) {
   return null;
 }
 
-// A branch or automatic review's report read back (backlog B34): `newest` is
-// the text of the newest assistant message (the verdict is read from it), and
-// `report` runs from the newest assistant message holding a gates or findings
-// heading through the newest one, so a report written in a step that also
-// called a tool, or before a critic's notice, is not lost to a closing line.
-// With no such heading, or the heading in the newest message, `report` is
-// `newest`. `messages` is oldest first.
-const REPORT_HEADING = /^\s*(?:#{1,6}\s*|\*\*\s*)(?:mechanical\s+gates?|gates?|(?:verified\s+)?findings)\b/im;
-export function assistantReport(messages) {
-  const texts = [];
-  for (const entry of Array.isArray(messages) ? messages : []) {
-    if (entry?.info?.role !== "assistant") continue;
-    texts.push(
-      (entry.parts ?? [])
-        .filter((part) => part?.type === "text" && typeof part.text === "string")
-        .map((part) => part.text)
-        .join("\n"),
-    );
+// A branch or automatic review's report read back (backlog B34). `newest` is
+// the text of the newest assistant message: the verdict and the nudge read
+// it alone. `report` runs from the newest assistant message that holds a
+// gates or findings heading through the newest one, so a report written in a
+// step that also called a tool, or before a nudge, is not lost to a closing
+// line. A round that ended stays out (the critic's round 1 on B34): walking
+// back, once the span crosses a user message with text (a critic's notice, a
+// relaunched critic's report, a nudge), an assistant message that holds a
+// verdict line ends the search. A heading inside a code fence or a quoted
+// line is not the review's own. With no heading found, or the heading in the
+// newest message, `report` is `newest`. `messages` is oldest first.
+const REPORT_HEADING = /^\s*(?:#{1,6}\s*|\*\*\s*)(?:mechanical\s+gates?|gates?|(?:verified\s+)?findings)\b/i;
+const FINDINGS_HEADING = /^\s*(?:#{1,6}\s*|\*\*\s*)(?:verified\s+)?findings\b/i;
+
+function messageText(entry) {
+  return (entry?.parts ?? [])
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n");
+}
+
+// The offset of the first line of `text`, outside code fences, that
+// `pattern` matches; -1 when none does. A quoted line ("> ## Findings")
+// never matches: the patterns are anchored at the line's start.
+function headingOffset(text, pattern) {
+  let fenced = false;
+  let offset = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    else if (!fenced && pattern.test(line)) return offset;
+    offset += line.length + 1;
   }
-  if (!texts.length) return { newest: null, report: null };
-  const newest = texts[texts.length - 1];
-  let from = texts.length - 1;
-  while (from >= 0 && !REPORT_HEADING.test(texts[from])) from--;
-  if (from < 0 || from === texts.length - 1) return { newest, report: newest };
-  return { newest, report: texts.slice(from).filter((text) => text.trim()).join("\n\n") };
+  return -1;
+}
+
+export function assistantReport(messages) {
+  const steps = [];
+  let newTurn = false;
+  for (const entry of Array.isArray(messages) ? messages : []) {
+    const role = entry?.info?.role;
+    if (role === "assistant") {
+      steps.push({ text: messageText(entry), newTurn });
+      newTurn = false;
+    } else if (messageText(entry).trim()) {
+      newTurn = true;
+    }
+  }
+  if (!steps.length) return { newest: null, report: null };
+  const last = steps.length - 1;
+  const newest = steps[last].text;
+  let from = -1;
+  let crossed = false;
+  for (let i = last; i >= 0; i--) {
+    if (i < last && steps[i + 1].newTurn) crossed = true;
+    if (crossed && extractVerdict(steps[i].text)) break;
+    if (headingOffset(steps[i].text, REPORT_HEADING) >= 0) {
+      from = i;
+      break;
+    }
+  }
+  if (from < 0 || from === last) return { newest, report: newest };
+  return {
+    newest,
+    report: steps
+      .slice(from)
+      .map((step) => step.text)
+      .filter((text) => text.trim())
+      .join("\n\n"),
+  };
+}
+
+/**
+ * `report` cut to `max` characters for a stored copy or an injected prompt,
+ * ending "\n[report truncated]" when cut (the read back's guard reads that
+ * ending). The cut drops the tail, and a report with a findings heading past
+ * its start has the findings section and what follows it moved first, so
+ * the P0 and P1 lines a toast counts are the ones kept (the critic's round 1
+ * on B34, P2 2: the gates and narration before the findings could push them
+ * past the cut). A report within `max` is returned as it is.
+ */
+export function cutReport(report, max) {
+  if (typeof report !== "string" || report.length <= max) return report;
+  const at = headingOffset(report, FINDINGS_HEADING);
+  const ordered = at > 0 ? `${report.slice(at).trimEnd()}\n\n${report.slice(0, at).trimEnd()}` : report;
+  return `${ordered.slice(0, max)}\n[report truncated]`;
 }
 
 // npm dist-tag names never contain range operators or whitespace; anything

@@ -179,25 +179,20 @@ export function extractVerdict(text) {
 }
 
 /**
- * A line of `text`, other than its verdict line, that starts with the
- * opposite verdict word (after list and emphasis marks), cut to 120
- * characters; or null. extractVerdict reads the last standalone verdict
- * line, so a report can say one verdict in its text and end with the
- * other; this names such a line for whoever reads the report.
+ * A line of `text` that is itself a bare verdict line for the opposite
+ * verdict (read as extractVerdict reads one: list and emphasis marks, a
+ * heading mark, a "Verdict:" prefix and trailing punctuation aside), as the
+ * verdict reader leaves it; or null. extractVerdict reads the last such
+ * line, so a report can state one verdict on a line of its own and end with
+ * the other; this names that line for whoever reads the report. A line that
+ * only starts with a verdict word is prose and never counts (backlog B30,
+ * the owner's (a) of 2026-11-21: 35 of 36 notes on lane reviews since
+ * 2026-11-17 were lines like "NO-SHIP is not triggered: ...").
  */
 export function verdictConflict(text, verdict) {
   if (typeof text !== "string" || (verdict !== "SHIP" && verdict !== "NO-SHIP")) return null;
-  const other = verdict === "SHIP" ? /^NO-SHIP(?=$|[\s,.:;!])/ : /^SHIP(?=$|[\s,.:;!])/;
-  const lines = text.split("\n");
-  let verdictLine = -1;
-  for (let i = lines.length - 1; i >= 0 && verdictLine === -1; i--) {
-    if (extractVerdict(lines[i]) === verdict) verdictLine = i;
-  }
-  for (let i = 0; i < lines.length; i++) {
-    if (i === verdictLine) continue;
-    const line = lines[i].replace(/[*_`]/g, "").replace(/^\s*(?:#{1,6}|[->]|\d+\.)?\s*(?:verdict\s*:)?\s*/i, "");
-    if (other.test(line)) return line.trim().slice(0, 120);
-  }
+  const other = verdict === "SHIP" ? "NO-SHIP" : "SHIP";
+  for (const line of text.split("\n")) if (extractVerdict(line) === other) return other;
   return null;
 }
 

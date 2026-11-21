@@ -20,6 +20,7 @@ import {
   formatCompactElapsed,
   formatTokenCount,
   severityTokens,
+  assistantReport,
 } from "./internals.js";
 
 // Dual-host entry: OpenCode 1.18.29+ reads `server`, OpenCode 2 reads
@@ -3406,6 +3407,17 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     const injected = auto.injections("parent-span")[0]?.text ?? "";
     assert.ok(injected.includes("the lock is never released"), `the automatic review injects the report's P1, not only its closing step: ${injected.slice(0, 400)}`);
     auto.hooks.dispose();
+
+    // The heading rule reads the shapes the live reports use: a markdown
+    // heading at any level and a bold label (the review writes
+    // `**Mechanical gates**` as an aside, observation 0651); a message with
+    // none of them never starts the report, and no assistant message reads
+    // as no report at all.
+    const bold = "**Mechanical gates:** `shellcheck` passed.\n\n**Findings**\n- P2 `a.sh:2`: the kept-line rule is written twice.\n\nSHIP";
+    assert.deepEqual(assistantReport([prompt, assistant(bold, "PASS"), assistant(closing)]), { newest: closing, report: `${bold}\n\n${closing}` }, "a bold-label report starts the span");
+    assert.deepEqual(assistantReport([prompt, assistant("I launched the critics.", "ok"), assistant(closing)]), { newest: closing, report: closing }, "a message with no gates or findings heading does not");
+    assert.deepEqual(assistantReport([prompt, assistant(report("x", "SHIP")), assistant("")]), { newest: "", report: report("x", "SHIP") }, "an empty newest message keeps the report and gives no verdict text");
+    assert.deepEqual(assistantReport([prompt]), { newest: null, report: null }, "no assistant message, no report");
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

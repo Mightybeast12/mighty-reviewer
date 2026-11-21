@@ -67,6 +67,33 @@ export function extractAssistantReport(messages, order) {
   return null;
 }
 
+// A branch or automatic review's report read back (backlog B34): `newest` is
+// the text of the newest assistant message (the verdict is read from it), and
+// `report` runs from the newest assistant message holding a gates or findings
+// heading through the newest one, so a report written in a step that also
+// called a tool, or before a critic's notice, is not lost to a closing line.
+// With no such heading, or the heading in the newest message, `report` is
+// `newest`. `messages` is oldest first.
+const REPORT_HEADING = /^\s*(?:#{1,6}\s*|\*\*\s*)(?:mechanical\s+gates?|gates?|(?:verified\s+)?findings)\b/im;
+export function assistantReport(messages) {
+  const texts = [];
+  for (const entry of Array.isArray(messages) ? messages : []) {
+    if (entry?.info?.role !== "assistant") continue;
+    texts.push(
+      (entry.parts ?? [])
+        .filter((part) => part?.type === "text" && typeof part.text === "string")
+        .map((part) => part.text)
+        .join("\n"),
+    );
+  }
+  if (!texts.length) return { newest: null, report: null };
+  const newest = texts[texts.length - 1];
+  let from = texts.length - 1;
+  while (from >= 0 && !REPORT_HEADING.test(texts[from])) from--;
+  if (from < 0 || from === texts.length - 1) return { newest, report: newest };
+  return { newest, report: texts.slice(from).filter((text) => text.trim()).join("\n\n") };
+}
+
 // npm dist-tag names never contain range operators or whitespace; anything
 // else ("^0.4.0", "~1.x") must not be silently retargeted to latest.
 const DIST_TAG = /^[A-Za-z][0-9A-Za-z._-]*$/;

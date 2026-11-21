@@ -160,6 +160,7 @@ import {
   pendingBackgroundCritics,
   verdictConflict,
   unbackedVerdictNote,
+  assistantReport,
   formatFindingsDigest,
   formatNoShipSummary,
   METADATA_KEY,
@@ -1011,22 +1012,20 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
     }
   }
 
-  async function lastAssistantText(reviewSessionID) {
+  // The review's newest assistant text (its verdict is read from it, as
+  // before) and the report to keep (backlog B34): OpenCode writes one
+  // assistant message per model step, and a review can close with a short
+  // line after a tool call or a critic's notice (lane c843, 2026-11-21), so
+  // the report runs from the newest assistant message that holds a gates or
+  // findings heading through the newest one.
+  async function lastAssistantTurn(reviewSessionID) {
     try {
       const res = await client.session.messages({ path: { id: reviewSessionID } });
-      const messages = res?.data ?? res ?? [];
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const entry = messages[i];
-        if (entry?.info?.role !== "assistant") continue;
-        return (entry.parts ?? [])
-          .filter((p) => p?.type === "text" && typeof p.text === "string")
-          .map((p) => p.text)
-          .join("\n");
-      }
+      return assistantReport(res?.data ?? res ?? []);
     } catch {
       // Best-effort only.
     }
-    return null;
+    return { newest: null, report: null };
   }
 
   // True while a critic the review launched in the background has not
@@ -1743,9 +1742,9 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
 
   async function handleBranchIdle(reviewSessionID) {
     if (await criticsStillRunning(reviewSessionID)) return;
-    const report = await lastAssistantText(reviewSessionID);
-    const verdict = extractVerdict(report);
-    if (!verdict && (await nudgeForVerdict(reviewSessionID, report))) return;
+    const { newest, report } = await lastAssistantTurn(reviewSessionID);
+    const verdict = extractVerdict(newest);
+    if (!verdict && (await nudgeForVerdict(reviewSessionID, newest))) return;
     const state = finishBranchReview(reviewSessionID, verdict, report);
     if (state) await releaseBranchWorktree(state);
   }
@@ -2093,13 +2092,13 @@ export const MightyReviewer = async ({ client, directory, worktree, $ }, options
       // user turn -> report the verdict via toast and stop, do not recurse.
       if (spawnedReviewSessions.has(sessionID)) {
         if (await criticsStillRunning(sessionID)) return;
-        const report = await lastAssistantText(sessionID);
-        const verdict = extractVerdict(report);
+        const { newest, report } = await lastAssistantTurn(sessionID);
+        const verdict = extractVerdict(newest);
         // No verdict means the orchestrator ended its turn early (typically
         // after launching the critics as background tasks): send it back to
         // collect results instead of finalizing a fizzled review. The
         // watchdog still bounds the session's total lifetime.
-        if (!verdict && (await nudgeForVerdict(sessionID, report))) return;
+        if (!verdict && (await nudgeForVerdict(sessionID, newest))) return;
         spawnedReviewSessions.delete(sessionID);
         sessionBaselines.delete(sessionID);
         sessionWroteCode.delete(sessionID);

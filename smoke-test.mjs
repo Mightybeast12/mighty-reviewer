@@ -3282,4 +3282,134 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
   }
 }
 
+// 40. A report written across steps keeps its body (backlog B34; lane c843's
+//     branch review on 2026-11-21 stored only its closing step). OpenCode
+//     writes one assistant message per model step, so a review that writes
+//     its report in a step that also calls a tool, or before a critic's
+//     notice, and then closes in a short step, has its report in an earlier
+//     message. The report read back runs from the newest assistant message
+//     holding a gates or findings heading through the newest one; the
+//     verdict is still read from the newest message alone. The closing text
+//     is c843's own; the report keeps the live reports' shape.
+{
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const scratch = path.join(os.tmpdir(), "opencode", "reviewer-test");
+  fs.mkdirSync(scratch, { recursive: true });
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "span-")));
+  let hooks;
+  try {
+    const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "user.email", "smoke@example.invalid");
+    git("config", "user.name", "smoke");
+    fs.writeFileSync(path.join(repo, "a.sh"), "echo a\n");
+    git("add", "a.sh");
+    git("commit", "-q", "-m", "base");
+    git("branch", "base-x");
+    git("checkout", "-q", "-b", "lane/x");
+    fs.writeFileSync(path.join(repo, "a.sh"), "echo a\necho kept\n");
+    git("commit", "-q", "-am", "x");
+    const report = (finding, verdict) =>
+      [
+        "## Review of base-x...lane/x (item C843)",
+        "",
+        "### Mechanical gates",
+        "- **shellcheck:** passed.",
+        "- **Gradle set:** not run (no direct tool).",
+        "",
+        "### Findings",
+        `- P2 \`a.sh:2\`: ${finding}.`,
+        "- P3 `a.sh:1`: a comment names the old flag.",
+        "",
+        verdict,
+      ].join("\n");
+    const closing = "The frames-kept test finished with exit code 0 and `DRIVER_FRAMES_KEPT_TEST=PASS`, which matches what I recorded in the report.\n\nSHIP";
+    const user = (text) => ({ info: { role: "user" }, parts: [{ type: "text", text }] });
+    const assistant = (text, toolOutput) => ({
+      info: { role: "assistant" },
+      parts: [
+        ...(text ? [{ type: "text", text }] : []),
+        ...(toolOutput ? [{ type: "tool", tool: "shell", state: { status: "completed", output: toolOutput } }] : []),
+      ],
+    });
+    const prompt = user("<!--adversarial-review-auto--> review the range");
+    const notice = user('<task_result session_id="ses_critic" state="completed">nothing material</task_result>');
+    const transcripts = new Map();
+    const prompts = [];
+    let n = 0;
+    const client = {
+      v2: true,
+      tui: { showToast: async () => {} },
+      app: { log: async () => {} },
+      session: {
+        get: async ({ path: p }) => ({ data: { id: p.id } }),
+        create: async () => ({ data: { id: `span-review-${++n}` } }),
+        update: async () => {},
+        abort: async () => {},
+        promptAsync: async ({ path: p }) => prompts.push(p.id),
+        messages: async ({ path: p }) => transcripts.get(p.id) ?? [],
+      },
+    };
+    hooks = await plugin({ client, directory: repo, worktree: repo, $: makeShell() }, { idleDebounceMs: 0, updateCheck: false });
+    const readBack = async (messages, first = false) => {
+      const started = await hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x", ...(first ? {} : { rerun: true }) }, { sessionID: "orch-span" });
+      assert.ok(started.includes("Branch review started"), started);
+      transcripts.set(`span-review-${n}`, messages);
+      await hooks.event({ event: { type: "session.idle", properties: { sessionID: `span-review-${n}` } } });
+      return hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-span" });
+    };
+
+    // c843's shape: the report in a step that also ran a test, then the
+    // closing step.
+    const c843 = await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP"), "DRIVER_FRAMES_KEPT_TEST=PASS"), assistant(closing)], true);
+    assert.ok(c843.includes("verdict: SHIP"), c843);
+    assert.ok(c843.includes("### Findings") && c843.includes("the kept-line rule is written twice"), `c843's shape keeps the report's findings: ${c843}`);
+    assert.ok(c843.indexOf("### Findings") < c843.indexOf("The frames-kept test finished"), "the report comes first, then the closing step");
+
+    // Across a notice: the report, a critic's notice, then a short closing
+    // turn (the benchmark's case 18 on 2026-11-14: "agrees with the review I
+    // gave above").
+    const acrossNotice = await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP")), notice, assistant("The risk critic's report is in; it agrees with the review I gave above.\n\nSHIP")]);
+    assert.ok(acrossNotice.includes("the kept-line rule is written twice") && acrossNotice.includes("agrees with the review I gave above"), `a closing turn after a notice keeps the report above it: ${acrossNotice}`);
+
+    // A report that said NO-SHIP, then a closing SHIP: the verdict is the
+    // newest message's, and the read back names the earlier NO-SHIP line.
+    const changed = await readBack([prompt, assistant(report("the kept-line rule is written twice", "NO-SHIP"), "DRIVER_FRAMES_KEPT_TEST=PASS"), assistant(closing)]);
+    assert.ok(changed.includes("verdict: SHIP"), changed);
+    assert.ok(changed.includes(`note: the report's text also states NO-SHIP ("NO-SHIP")`), `the earlier NO-SHIP is named: ${changed}`);
+
+    // Controls. One report message reads back as it is.
+    const single = await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP"))]);
+    assert.ok(single.includes("### Findings") && !single.includes("note:"), single);
+    // A newer full report replaces an older one: nothing stale carried on.
+    const newer = await readBack([prompt, assistant(report("STALE finding", "SHIP")), notice, assistant(report("the fresh finding", "SHIP"))]);
+    assert.ok(newer.includes("the fresh finding") && !newer.includes("STALE finding"), `only the newest report is kept: ${newer}`);
+    // An earlier report's verdict never stands for a newest message that
+    // has none: the review is nudged for its verdict, as before (two
+    // prompts: its start and the nudge).
+    await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP")), notice, assistant("Waiting for the slop critic.")]);
+    assert.equal(prompts.filter((id) => id === `span-review-${n}`).length, 2, "a newest message without a verdict is nudged, whatever an earlier one said");
+    assert.ok((await hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-span" })).includes("still running"), "and the review stays running");
+
+    // The automatic review reads its report the same way: a NO-SHIP whose P1
+    // is in the step before the closing one injects the P1.
+    const auto = await makeHarness("unused", { options: { updateCheck: false } });
+    auto.setMessages([
+      prompt,
+      assistant(["## Mechanical gates", "- **Typecheck:** passed.", "", "## Findings", "- P1 `a.js:3`: the lock is never released.", "", "NO-SHIP"].join("\n"), "exit 1"),
+      assistant("The probe run confirms the P1 above.\n\nNO-SHIP"),
+    ]);
+    await auto.turn("parent-span", "edit");
+    await auto.childIdle("child-1");
+    const injected = auto.injections("parent-span")[0]?.text ?? "";
+    assert.ok(injected.includes("the lock is never released"), `the automatic review injects the report's P1, not only its closing step: ${injected.slice(0, 400)}`);
+    auto.hooks.dispose();
+  } finally {
+    await hooks?.dispose();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 console.log("ALL SMOKE TESTS PASSED");

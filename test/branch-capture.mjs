@@ -10,7 +10,8 @@
 // run 10's two lines (the critics' line ranges, the background wait) and
 // the critic's round on them (step 3's order no longer says never to end
 // the turn while a critique is pending); B24 runs its git directly and
-// adds nothing when the base did not move,
+// adds nothing when the base did not move; B33's line saying the verdict
+// is otherwise SHIP,
 // each diff checked to be exactly those lines).
 // It takes the plugin factory and the shell
 // maker as arguments, so the same capture runs on any version's files.

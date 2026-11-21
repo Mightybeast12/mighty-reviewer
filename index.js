@@ -637,6 +637,10 @@ function buildReviewPrompt(languageHints, projectRules, timeoutMs, scope = null)
     "   If there are no findings, say so in one line.",
     "7. End with ONE terse verdict covering ALL reviews, stated as exactly the single word SHIP or the single word NO-SHIP on its own line:",
     "   - If any mechanical gate failed, or any VERIFIED P0/P1 finding survived, the verdict is NO-SHIP. Do NOT fix anything yourself; the findings list above is the fix list.",
+    // Backlog B33 (the owner's yes of 2026-11-21): the rule said only when
+    // NO-SHIP is required, so a NO-SHIP by judgement broke no line of it (E1
+    // on c751, c759 and c819).
+    "   - Otherwise the verdict is SHIP. An incomplete pass, a critic that read part of the change, or your own doubt is written as a not-run line or an unverified P3 finding, never as NO-SHIP.",
     `   - ${PROSE_RULE}`,
     ...(scope
       ? [`   - ${UNRUN_GATE_RULE}`, "   - Write SHIP or NO-SHIP only as the verdict line itself: never start any other line of the report with either word."]

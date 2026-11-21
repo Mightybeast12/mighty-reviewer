@@ -3248,7 +3248,8 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     }
     const branchGates = Array.from({ length: 1500 }, (_, i) => `- **Check ${i}:** clean.`).join("\n");
     const cutBranch = await readBack(`## Mechanical gates\n${branchGates}\n\n## Findings\n- P1 \`a.js:3\`: the lock is never released.\n\nNO-SHIP`);
-    assert.ok(cutBranch.includes("verdict: NO-SHIP") && cutBranch.includes("[report truncated]") && !cutBranch.includes("the lock is never released"), "the branch copy is cut before its P1");
+    // Since B34's round 2 a cut keeps the findings first, so the P1 is kept.
+    assert.ok(cutBranch.includes("verdict: NO-SHIP") && cutBranch.includes("[report truncated]") && cutBranch.includes("the lock is never released"), "the branch copy is cut from its tail with the findings first");
     assert.equal(noteLine(cutBranch), null, `a P1 past the branch copy's cut still backs NO-SHIP: ${cutBranch.slice(-200)}`);
 
     // The automatic review's read back (review_status) carries the same
@@ -3274,7 +3275,7 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     await cut.turn("parent-cut", "edit");
     await cut.childIdle("child-1");
     const cutStatus = await cut.hooks.tool.review_status.execute({}, { sessionID: "parent-cut" });
-    assert.ok(cutStatus.includes("[report truncated]") && !cutStatus.includes("the lock is never released"), "the stored copy is cut before its P1");
+    assert.ok(cutStatus.includes("[report truncated]") && cutStatus.includes("the lock is never released"), "the stored copy is cut from its tail with the findings first");
     assert.equal(noteLine(cutStatus), null, `a P1 past the cut still backs NO-SHIP: ${cutStatus.slice(-300)}`);
     cut.hooks.dispose();
   } finally {
@@ -3369,11 +3370,23 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     assert.ok(c843.includes("### Findings") && c843.includes("the kept-line rule is written twice"), `c843's shape keeps the report's findings: ${c843}`);
     assert.ok(c843.indexOf("### Findings") < c843.indexOf("The frames-kept test finished"), "the report comes first, then the closing step");
 
-    // Across a notice: the report, a critic's notice, then a short closing
-    // turn (the benchmark's case 18 on 2026-11-14: "agrees with the review I
-    // gave above").
+    // A round that ended (its message holds a verdict line) before a new
+    // turn (a critic's notice, a relaunched critic's report, a nudge) is not
+    // carried into the next round's read back (the critic's round 1 on B34,
+    // its P2 1): a stale round-1 NO-SHIP with a P1, then a closing SHIP with
+    // no heading, reads back as the closing alone, with no note.
+    const staleRound = await readBack([prompt, assistant("## Findings\n- P1 `a.js:1`: the stale round's lock is never released.\n\nNO-SHIP"), notice, assistant("- P3 `b.js:2`: a name.\n\nSHIP")]);
+    assert.ok(staleRound.includes("verdict: SHIP") && !staleRound.includes("the stale round's lock"), `a finished round before a notice is not carried: ${staleRound}`);
+    assert.ok(!staleRound.includes("note:"), `and no note reads the stale round: ${staleRound}`);
+    // The same with SHIP on both sides (the benchmark's case 18 on
+    // 2026-11-14, "agrees with the review I gave above"): the closing alone,
+    // as 0.19.0 read it.
     const acrossNotice = await readBack([prompt, assistant(report("the kept-line rule is written twice", "SHIP")), notice, assistant("The risk critic's report is in; it agrees with the review I gave above.\n\nSHIP")]);
-    assert.ok(acrossNotice.includes("the kept-line rule is written twice") && acrossNotice.includes("agrees with the review I gave above"), `a closing turn after a notice keeps the report above it: ${acrossNotice}`);
+    assert.ok(!acrossNotice.includes("the kept-line rule is written twice") && acrossNotice.includes("agrees with the review I gave above"), `a finished round is not carried even when it agrees: ${acrossNotice}`);
+    // A report with no verdict line, the plugin's verdict nudge, then the
+    // answer: one round, so the report is kept with the answer.
+    const nudgeAnswer = await readBack([prompt, assistant(report("the kept-line rule is written twice", "").trimEnd()), user("Your review ended without a verdict line. Give it now."), assistant("SHIP")]);
+    assert.ok(nudgeAnswer.includes("verdict: SHIP") && nudgeAnswer.includes("the kept-line rule is written twice"), `a nudge's answer keeps the report it closes: ${nudgeAnswer}`);
 
     // A report that said NO-SHIP, then a closing SHIP: the verdict is the
     // newest message's, and the read back names the earlier NO-SHIP line.
@@ -3418,6 +3431,36 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     assert.deepEqual(assistantReport([prompt, assistant("I launched the critics.", "ok"), assistant(closing)]), { newest: closing, report: closing }, "a message with no gates or findings heading does not");
     assert.deepEqual(assistantReport([prompt, assistant(report("x", "SHIP")), assistant("")]), { newest: "", report: report("x", "SHIP") }, "an empty newest message keeps the report and gives no verdict text");
     assert.deepEqual(assistantReport([prompt]), { newest: null, report: null }, "no assistant message, no report");
+    // A heading inside a code fence or a quoted line is a critic's or a
+    // file's text, not the review's report (the critic's round 1, P3).
+    const fenced = "The risk critic wrote:\n```\n## Findings\n- P1 `a.js:1`: quoted.\n```";
+    assert.deepEqual(assistantReport([prompt, assistant(fenced, "ok"), assistant(closing)]), { newest: closing, report: closing }, "a fenced heading does not start the span");
+    const quoted = "The design critic wrote:\n> ## Findings\n> - P2 `a.js:1`: quoted.";
+    assert.deepEqual(assistantReport([prompt, assistant(quoted, "ok"), assistant(closing)]), { newest: closing, report: closing }, "a quoted heading does not start the span");
+    // Across a notice, a report with no verdict line is the same round
+    // (the critic's second row); one with a verdict line ended its round.
+    const open = "## Findings\n- P2 `a.js:1`: x.";
+    assert.deepEqual(assistantReport([prompt, assistant(open), notice, assistant("- P3 `b.js:2`: y.")]), { newest: "- P3 `b.js:2`: y.", report: `${open}\n\n- P3 \`b.js:2\`: y.` }, "a report without a verdict line spans the notice");
+    assert.deepEqual(assistantReport([prompt, assistant(`${open}\n\nNO-SHIP`), notice, assistant("SHIP")]), { newest: "SHIP", report: "SHIP" }, "a report with a verdict line ended its round");
+    // An idle entry (the adapter maps it to a user message with no text) is
+    // no new turn.
+    assert.deepEqual(assistantReport([prompt, assistant(report("x", "SHIP"), "PASS"), user(""), assistant(closing)]).report, `${report("x", "SHIP")}\n\n${closing}`, "an empty user entry does not end the round");
+
+    // A long report is cut from its tail with the findings first (the
+    // critic's round 1, P2 2): the automatic review's injected text and its
+    // stored copy keep a P1 that sits past the cut's 8000 characters.
+    const longGates = Array.from({ length: 360 }, (_, i) => `- **Check ${i}:** clean.`).join("\n");
+    const longReport = `## Mechanical gates\n${longGates}\n\n## Findings\n- P1 \`a.js:3\`: the lock is never released.\n\nNO-SHIP`;
+    assert.ok(longReport.indexOf("- P1") > 8000 && longReport.length < 9500, `the P1 starts past 8000 characters (${longReport.indexOf("- P1")} of ${longReport.length})`);
+    const longAuto = await makeHarness("unused", { options: { updateCheck: false } });
+    longAuto.setMessages([prompt, assistant(longReport, "exit 1"), assistant("The probe run confirms the P1 above.\n\nNO-SHIP")]);
+    await longAuto.turn("parent-long", "edit");
+    await longAuto.childIdle("child-1");
+    const longInjected = longAuto.injections("parent-long")[0]?.text ?? "";
+    assert.ok(longInjected.includes("the lock is never released") && longInjected.includes("[report truncated]"), `the injected text keeps the P1 past the cut: ${longInjected.slice(0, 300)}`);
+    const longStatus = await longAuto.hooks.tool.review_status.execute({}, { sessionID: "parent-long" });
+    assert.ok(longStatus.includes("the lock is never released") && longStatus.includes("[report truncated]"), `the stored copy keeps it too: ${longStatus.slice(0, 300)}`);
+    longAuto.hooks.dispose();
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

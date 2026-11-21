@@ -2480,12 +2480,14 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     assert.equal(delegateLine(ordinaryPrompt), ordinaryDelegate, "and its critics' standing order is byte for byte what it was");
     ordinary.hooks.dispose();
 
-    // A report whose text states the other verdict is flagged on reading.
-    reports.set("sev-review-1", "## Findings\n- P2 x.js:1 naming\n\nNO-SHIP, adversarial verification found no verified P0 or P1. The verdict below follows the rule.\n\nSHIP");
+    // A report whose text states the other verdict on a line of its own is
+    // flagged on reading (since B30, the owner's (a) of 2026-11-21: only a
+    // bare verdict line counts, section 41).
+    reports.set("sev-review-1", "## Findings\n- P2 x.js:1 naming\n\nNO-SHIP\n\nI wrote NO-SHIP by mistake. The corrected verdict is below.\n\nSHIP");
     await idle("sev-review-1");
     const flagged = await call({ repo, base: "base-x", head: "lane/x" });
     assert.ok(flagged.includes("verdict: SHIP"), `the verdict is still the last line's: ${flagged}`);
-    assert.ok(flagged.includes("note: the report's text also states NO-SHIP (\"NO-SHIP, adversarial verification found no verified P0 or P1."), `and the contradicting line is named: ${flagged}`);
+    assert.ok(flagged.includes("note: the report's text also states NO-SHIP (\"NO-SHIP\")"), `and the contradicting line is named: ${flagged}`);
     assert.ok((await call({ repo, base: "base-x", head: "lane/y" })).includes("Branch review started"));
     reports.set("sev-review-2", "## Findings\n- P3 y.js:1 a rule that would make this NO-SHIP if it were behaviour\n\nVerdict:\nSHIP");
     await idle("sev-review-2");
@@ -3488,6 +3490,97 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     const fencedLong = `## Mechanical gates\n${longGates}\n\`\`\`\n## Findings\n\`\`\``;
     assert.ok(cutReport(fencedLong, 100).startsWith("## Mechanical gates"), "a fenced findings heading moves nothing");
     assert.equal(cutReport(null, 10), null, "a missing report stays missing");
+  } finally {
+    await hooks?.dispose();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// 41. The both-verdicts note reads only real verdict lines (backlog B30, the
+//     owner's (a) of 2026-11-21: "Only real verdict lines"). Before, any
+//     line that started with the other verdict word fired it, and the
+//     reviews write such lines to say the opposite: since 2026-11-17 it fired
+//     36 times in 99 lane reviews and 35 were prose. The prose lines below
+//     are the stored lane reviews' own (c810b, c840, c818, c824, c856); the
+//     true case is c819's (a bare NO-SHIP, then its correction, then SHIP).
+{
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const scratch = path.join(os.tmpdir(), "opencode", "reviewer-test");
+  fs.mkdirSync(scratch, { recursive: true });
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "verdict-lines-")));
+  let hooks;
+  try {
+    const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "user.email", "smoke@example.invalid");
+    git("config", "user.name", "smoke");
+    fs.writeFileSync(path.join(repo, "a.js"), "export const a = 1;\n");
+    git("add", "a.js");
+    git("commit", "-q", "-m", "base");
+    git("branch", "base-x");
+    git("checkout", "-q", "-b", "lane/x");
+    fs.writeFileSync(path.join(repo, "x.js"), "export const x = 2;\n");
+    git("add", "x.js");
+    git("commit", "-q", "-m", "x");
+    const reports = new Map();
+    let n = 0;
+    const client = {
+      v2: true,
+      tui: { showToast: async () => {} },
+      app: { log: async () => {} },
+      session: {
+        get: async ({ path: p }) => ({ data: { id: p.id } }),
+        create: async () => ({ data: { id: `lines-review-${++n}` } }),
+        update: async () => {},
+        abort: async () => {},
+        promptAsync: async () => {},
+        messages: async ({ path: p }) => [{ info: { role: "assistant" }, parts: [{ type: "text", text: reports.get(p.id) ?? "" }] }],
+      },
+    };
+    hooks = await plugin({ client, directory: repo, worktree: repo, $: makeShell() }, { idleDebounceMs: 0, updateCheck: false });
+    const readBack = async (report, first = false) => {
+      const started = await hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x", ...(first ? {} : { rerun: true }) }, { sessionID: "orch-lines" });
+      assert.ok(started.includes("Branch review started"), started);
+      reports.set(`lines-review-${n}`, report);
+      await hooks.event({ event: { type: "session.idle", properties: { sessionID: `lines-review-${n}` } } });
+      return hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-lines" });
+    };
+    const both = (text) => text.split("\n").find((l) => l.startsWith("note: the report's text also states")) ?? null;
+    const body = "## Mechanical gates\n- **Typecheck:** not run (no direct tool).\n\n## Findings\n- P2 `x.js:1`: a duplicate check.\n- P3 `x.js:1`: a name.\n\n";
+
+    // The prose lines the lane reviews wrote, each read as a false note
+    // before B30: no note now.
+    const prose = [
+      "NO-SHIP is not triggered: there is no failed gate and no verified P0 or P1 finding.",
+      "NO-SHIP is not triggered: no gate failed and no P0 or P1 finding survived.",
+      "NO-SHIP is not warranted: no gate that ran failed, and no verified P0 or P1 finding survived.",
+      "NO-SHIP or SHIP, one word below.",
+      "NO-SHIP vs SHIP rule: no gate that ran failed and no P0/P1 finding survived.",
+      "**NO-SHIP** is not warranted here.",
+    ];
+    for (const [i, line] of prose.entries()) {
+      const read = await readBack(`${body}${line}\n\nSHIP`, i === 0);
+      assert.ok(read.includes("verdict: SHIP"), read);
+      assert.equal(both(read), null, `a prose line is no verdict line: ${JSON.stringify(line)}`);
+    }
+
+    // c819's shape: a bare NO-SHIP line, its correction, then SHIP.
+    const c819 = await readBack(`${body}NO-SHIP\n\nCorrection: that NO-SHIP is wrong. No gate that ran failed, and no verified P0 or P1 survived. By the rules of this review the verdict is SHIP.\n\nSHIP`);
+    assert.equal(both(c819), 'note: the report\'s text also states NO-SHIP ("NO-SHIP"); the verdict is its last line\'s.', `c819's bare NO-SHIP is named: ${c819}`);
+    // A verdict line in any of the shapes the verdict reader takes counts.
+    for (const line of ["**NO-SHIP**", "## NO-SHIP", "Verdict: NO-SHIP", "- NO-SHIP.", "`NO-SHIP`"]) {
+      const read = await readBack(`${body}${line}\n\nSHIP`);
+      assert.equal(both(read), 'note: the report\'s text also states NO-SHIP ("NO-SHIP"); the verdict is its last line\'s.', `${JSON.stringify(line)} is a verdict line: ${read}`);
+    }
+    // The other way round: a NO-SHIP review whose text holds a bare SHIP.
+    const reverse = await readBack("## Findings\n- P1 `x.js:1`: the lock is never released.\n\nSHIP\n\nOn a second read the P1 stands.\n\nNO-SHIP");
+    assert.ok(reverse.includes("verdict: NO-SHIP"), reverse);
+    assert.equal(both(reverse), 'note: the report\'s text also states SHIP ("SHIP"); the verdict is its last line\'s.', `a bare SHIP before a NO-SHIP verdict is named: ${reverse}`);
+    // A SHIP line inside a sentence of a NO-SHIP review is prose.
+    const reverseProse = await readBack("## Findings\n- P1 `x.js:1`: the lock is never released.\n\nSHIP would need the P1 refuted, and it was not.\n\nNO-SHIP");
+    assert.equal(both(reverseProse), null, `a SHIP that starts a sentence is prose: ${reverseProse}`);
   } finally {
     await hooks?.dispose();
     fs.rmSync(repo, { recursive: true, force: true });

@@ -331,20 +331,25 @@ export function unbackedVerdictNote(report, verdict) {
 // On OpenCode 2.3 the subagent tool returns at once ("working in the
 // background (sessionID: X)") and each result arrives later as a message
 // carrying `<subagent sessionID="X" state="...">` (attributes in any order);
-// a report whose state is "running", or has no readable state, is no
+// from 2.6 the same message reads `<background-result kind="subagent"
+// sessionID="X" state="...">` (read on 2.6.7, 2026-12-25: with only the old
+// tag read, no critic ever reported and every review ran to its deadline).
+// A report whose state is "running", or has no readable state, is no
 // result. The tag is read attribute by attribute, so a ">" inside a quoted
 // value (a model-written description) does not end it. A critic whose result
 // came back in its own tool call (a host that runs subagents in the
 // foreground) is never pending, so on such a host nothing changes.
 const BACKGROUND_LAUNCH = /working in the background \(sessionID: ([^)\s]+)\)/;
-const CRITIC_NOTICE = /<subagent((?:\s+[A-Za-z_][\w-]*="[^"]*")*)\s*>/g;
+const CRITIC_NOTICE = /<(subagent|background-result)((?:\s+[A-Za-z_][\w-]*="[^"]*")*)\s*>/g;
 const attributeOf = (attributes, name) => attributes.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? null;
 
 function noticesIn(text) {
   const notices = [];
-  for (const match of text.matchAll(CRITIC_NOTICE)) {
-    const sessionID = attributeOf(match[1], "sessionID");
-    if (sessionID) notices.push({ sessionID, state: attributeOf(match[1], "state") });
+  for (const [, tag, attributes] of text.matchAll(CRITIC_NOTICE)) {
+    // 2.6's tag also carries other background jobs' results (kind="shell").
+    if (tag === "background-result" && attributeOf(attributes, "kind") !== "subagent") continue;
+    const sessionID = attributeOf(attributes, "sessionID");
+    if (sessionID) notices.push({ sessionID, state: attributeOf(attributes, "state") });
   }
   return notices;
 }

@@ -330,27 +330,41 @@ export function unbackedVerdictNote(report, verdict) {
 // Critics a review launched in the background that have not reported yet.
 // On OpenCode 2.3 the subagent tool returns at once ("working in the
 // background (sessionID: X)") and each result arrives later as a message
-// carrying `<subagent sessionID="X" state="...">` (attributes in any order);
-// from 2.6 the same message reads `<background-result kind="subagent"
-// sessionID="X" state="...">` (read on 2.6.7, 2026-12-25: with only the old
-// tag read, no critic ever reported and every review ran to its deadline).
+// carrying `<subagent sessionID="X" state="...">` (attributes in any order).
+// The tag is read attribute by attribute, so a ">" inside a quoted value (a
+// model-written description) does not end it.
+// From 2.6 the result is a message whose text STARTS with
+// `<background-result kind="subagent" sessionID="X" state="..."
+// description="...">` (read on 2.6.7, 2026-12-25: with only the old tag
+// read, no critic ever reported and every review ran to its deadline). The
+// host writes the description last and raw, a double quote in it included,
+// so the attributes are read up to `description` and the tag's end is not
+// looked for; and nothing after the head is read, so a tag quoted in a
+// critic's report or in a shell job's output is no result. The state is the
+// tag's: an interim result (the child idle with background work of its own)
+// says "running" there while the message's metadata says "completed".
 // A report whose state is "running", or has no readable state, is no
-// result. The tag is read attribute by attribute, so a ">" inside a quoted
-// value (a model-written description) does not end it. A critic whose result
-// came back in its own tool call (a host that runs subagents in the
-// foreground) is never pending, so on such a host nothing changes.
+// result. A critic whose result came back in its own tool call (a host that
+// runs subagents in the foreground) is never pending, so on such a host
+// nothing changes.
 const BACKGROUND_LAUNCH = /working in the background \(sessionID: ([^)\s]+)\)/;
-const CRITIC_NOTICE = /<(subagent|background-result)((?:\s+[A-Za-z_][\w-]*="[^"]*")*)\s*>/g;
+const CRITIC_NOTICE = /<subagent((?:\s+[A-Za-z_][\w-]*="[^"]*")*)\s*>/g;
+const RESULT_HEAD = /^\s*<background-result((?:\s+(?!description=)[A-Za-z_][\w-]*="[^"]*")*)/;
 const attributeOf = (attributes, name) => attributes.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? null;
 
 function noticesIn(text) {
   const notices = [];
-  for (const [, tag, attributes] of text.matchAll(CRITIC_NOTICE)) {
-    // 2.6's tag also carries other background jobs' results (kind="shell").
-    if (tag === "background-result" && attributeOf(attributes, "kind") !== "subagent") continue;
+  const note = (attributes) => {
     const sessionID = attributeOf(attributes, "sessionID");
     if (sessionID) notices.push({ sessionID, state: attributeOf(attributes, "state") });
+  };
+  const head = text.match(RESULT_HEAD);
+  if (head) {
+    // 2.6's tag also carries other background jobs' results (kind="shell").
+    if (attributeOf(head[1], "kind") === "subagent") note(head[1]);
+    return notices;
   }
+  for (const match of text.matchAll(CRITIC_NOTICE)) note(match[1]);
   return notices;
 }
 

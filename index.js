@@ -612,7 +612,7 @@ function buildReviewPrompt(languageHints, projectRules, timeoutMs, scope = null)
     // verdict (pendingBackgroundCritics).
     ...(scope
       ? [
-          "   If the task tool returns at once with a session id (the critics run in the background), end your turn once all four are dispatched, without a verdict: each critic's result arrives as a <subagent> message and resumes you. Write the report and the verdict line only after all four have reported.",
+          "   If the task tool returns at once with a session id (the critics run in the background), end your turn once all four are dispatched, without a verdict: each critic's result arrives as a later message and resumes you. Write the report and the verdict line only after all four have reported.",
         ]
       : []),
     ...(languageHints.length

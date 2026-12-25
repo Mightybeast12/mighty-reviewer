@@ -2506,7 +2506,10 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
     // (c715's slop critic "could not run git diff"), and on OpenCode 2.3 the
     // critics always run in the background.
     const handOff = "   The critics have no shell and cannot run git: put into each critic's task the changed files with their changed line ranges (the `@@` lines of `git -C ";
-    const waitLine = "   If the task tool returns at once with a session id (the critics run in the background), end your turn once all four are dispatched, without a verdict: each critic's result arrives as a <subagent> message and resumes you. Write the report and the verdict line only after all four have reported.";
+    // B37's critic (P3): the line named 2.3's `<subagent>` message; 2.6
+    // sends another, which the launch's own text names, so it names none.
+    const waitLine = "   If the task tool returns at once with a session id (the critics run in the background), end your turn once all four are dispatched, without a verdict: each critic's result arrives as a later message and resumes you. Write the report and the verdict line only after all four have reported.";
+    assert.ok(!branchPrompt.includes("<subagent>"), "the branch prompt names no result tag of one host version");
     assert.ok(branchPrompt.includes(handOff) && branchPrompt.includes("diff -U0 ") && branchPrompt.includes("and the whole diff when it is under 400 lines."), "a branch review hands each critic the changed line ranges");
     assert.ok(branchPrompt.includes(waitLine), "and waits for background critics before its verdict");
     // The critic's round (P3 d): the branch order no longer says never to
@@ -3688,12 +3691,14 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
   const hostLaunch = (ids) => ({
     type: "assistant",
     agent: "build",
-    content: ids.map((id) => ({ type: "tool", id: `tooluse_${id}`, name: "subagent", executed: false, state: { status: "completed", input: { agent: "adversarial-risk-critic" }, content: [{ type: "text", text: launchText(id) }], metadata: {} } })),
+    content: ids.map((id) => ({ type: "tool", id: `tooluse_${id}`, name: "subagent", executed: false, state: { status: "completed", input: { agent: "adversarial-risk-critic" }, content: [{ type: "text", text: launchText(id) }], metadata: { sessionID: id, status: "running", truncated: false } } })),
   });
-  const hostResult = (id, state = "completed", description = "Adversarial risk critique") => ({
+  // The metadata's state is "completed" on every result the host sent,
+  // the interim one included; only the tag tells them apart.
+  const hostResult = (id, state = "completed", description = "Adversarial risk critique", body = `findings of ${id}`) => ({
     type: "synthetic",
-    metadata: { source: "subagent", childID: id, agent: "adversarial-risk-critic", state },
-    text: `<background-result kind="subagent" sessionID="${id}" state="${state}" description="${description}">\nfindings of ${id}\n</background-result>`,
+    metadata: { source: "subagent", childID: id, agent: "adversarial-risk-critic", state: "completed" },
+    text: `<background-result kind="subagent" sessionID="${id}" state="${state}" description="${description}">\n${body}\n</background-result>`,
     description,
   });
   const hostIdle = { type: "idle", outcome: "succeeded" };
@@ -3736,10 +3741,36 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
   assert.equal(endsWithCriticNotice(await mapped([one, { type: "synthetic", text: '<background-result kind="shell" id="sh_1" state="completed" command="sleep 5">\n(no output, exit code 0)\n</background-result>' }])), false, "nor is it a critic's notice waiting for an answer");
   assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1", "completed", "risk > 2 paths")])), [], "a > in the description does not hide the state");
   assert.deepEqual(
-    pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<background-result description="critique" state="completed" sessionID="ses_c1" kind="subagent">\nx\n</background-result>' }])),
+    pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<background-result state="completed" sessionID="ses_c1" kind="subagent" description="critique">\nx\n</background-result>' }])),
     [],
-    "and the attributes are read in any order",
+    "and the attributes before the description are read in any order",
   );
+
+  // The critic's round 1 on B37 and the probe of the same day on a scratch
+  // 2.6.7 server (the tooling reviewer's evidence, probe267). The host
+  // writes the description raw: a double quote in it is not escaped.
+  const quoted = 'Critique the "background" reader';
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1", "completed", quoted)])), [], "a double quote in a critic's description does not hide its result");
+  assert.equal(endsWithCriticNotice(await mapped([one, hostResult("ses_c1", "completed", quoted)])), true, "and that result is seen as one the review has not answered");
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1", "running", quoted)])), ["ses_c1"], "an interim result with such a description is still interim");
+  // A child that goes idle with a background job of its own still out: the
+  // host's tag says running while the message's metadata says completed.
+  const interim = hostResult("ses_c1", "running", "Adversarial risk critique", "STARTED\n\nBackground work still running:\n- shell (sh_1): sleep 20; echo SLEPT_CHILD");
+  assert.equal(interim.metadata.state, "completed");
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, interim])), ["ses_c1"], "an interim result is read from the tag's state, whatever the metadata says");
+  // A result tag quoted in another message's body is no result: only the
+  // tag a 2.6 message starts with is read.
+  const two = hostLaunch(["ses_c1", "ses_c2"]);
+  const quoting26 = hostResult("ses_c1", "completed", "Design principles critique", 'The other critic\'s result will read:\n<background-result kind="subagent" sessionID="ses_c2" state="completed" description="x">\ndone\n</background-result>');
+  assert.deepEqual(pendingBackgroundCritics(await mapped([two, quoting26])), ["ses_c2"], "a 2.6 result tag quoted in a critic's report is not the quoted critic's result");
+  const quoting23 = hostResult("ses_c1", "completed", "Design principles critique", 'On 2.3 it read:\n<subagent sessionID="ses_c2" state="completed">\ndone\n</subagent>');
+  assert.deepEqual(pendingBackgroundCritics(await mapped([two, quoting23])), ["ses_c2"], "nor is a 2.3 tag quoted in a 2.6 result");
+  const shellQuoting = { type: "synthetic", text: '<background-result kind="shell" id="sh_1" state="completed" command="cat notes.txt">\n<background-result kind="subagent" sessionID="ses_c2" state="completed" description="x">\n</background-result>' };
+  assert.deepEqual(pendingBackgroundCritics(await mapped([two, shellQuoting])), ["ses_c1", "ses_c2"], "nor a tag in a background shell job's output");
+  assert.equal(endsWithCriticNotice(await mapped([two, shellQuoting])), false, "which is no critic's notice waiting for an answer either");
+  // A follow-up sent to a critic after its result: the host's tool result
+  // is the launch line again, so the critic is out again.
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1"), hostLaunch(["ses_c1"]), hostResult("ses_c1", "completed", "second round")])), [], "a follow-up round is read from its own launch line and its own result");
   // A critic sent back to work after its report is out again until its next one.
   assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1"), one])), ["ses_c1"], "a critic relaunched after a 2.6 result is out again");
   assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1"), one, hostResult("ses_c1")])), [], "until it reports again");

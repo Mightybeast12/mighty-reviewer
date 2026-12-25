@@ -3670,4 +3670,167 @@ assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric ident
   }
 }
 
+// 43. OpenCode 2.6's result message (backlog B37; the tooling reviewer's
+//     host check of 2026-12-25 on 2.6.7). The host now delivers a background
+//     subagent's result as `<background-result kind="subagent" sessionID="X"
+//     state="..." description="...">` where 2.3 sent `<subagent sessionID="X"
+//     state="...">`. Reading only the old tag, no critic ever counted as
+//     reported: both reviews of the check wrote their report within 2.5
+//     minutes and ran to the 20-minute deadline with no verdict recorded.
+//     The texts below are the ones the 2.6.7 server wrote, through v2.js's
+//     own mapping of a host message.
+{
+  const { backgroundCritics, pendingBackgroundCritics, endsWithCriticNotice } = await import("./internals.js");
+  const { createV2Setup } = await import("./v2.js");
+  const launchText = (id) =>
+    `The subagent is working in the background (sessionID: ${id}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.`;
+  // The host's own message shapes (ctx.session.context on 2.6.7).
+  const hostLaunch = (ids) => ({
+    type: "assistant",
+    agent: "build",
+    content: ids.map((id) => ({ type: "tool", id: `tooluse_${id}`, name: "subagent", executed: false, state: { status: "completed", input: { agent: "adversarial-risk-critic" }, content: [{ type: "text", text: launchText(id) }], metadata: {} } })),
+  });
+  const hostResult = (id, state = "completed", description = "Adversarial risk critique") => ({
+    type: "synthetic",
+    metadata: { source: "subagent", childID: id, agent: "adversarial-risk-critic", state },
+    text: `<background-result kind="subagent" sessionID="${id}" state="${state}" description="${description}">\nfindings of ${id}\n</background-result>`,
+    description,
+  });
+  const hostIdle = { type: "idle", outcome: "succeeded" };
+  const hostSay = (text) => ({ type: "assistant", agent: "build", content: [{ type: "text", text }] });
+  const hostPrompt = { type: "user", text: "<!--adversarial-review-auto-->\nreview" };
+  // What the plugin reads: the host transcript through v2.js's adapter.
+  let hostTranscript = [];
+  let legacy;
+  await createV2Setup(async ({ client: legacyClient }) => {
+    legacy = legacyClient;
+    return {};
+  })({ options: {}, location: { directory: "/x/project" }, session: { context: async () => hostTranscript } });
+  const mapped = async (transcript) => {
+    hostTranscript = transcript;
+    return (await legacy.session.messages({ path: { id: "any" } })).data;
+  };
+  const crits = ["ses_c1", "ses_c2", "ses_c3", "ses_c4"];
+
+  // The transcript of the check's case 23, as the host wrote it.
+  const waiting = [hostPrompt, hostLaunch(crits), hostSay("I've started all four critics."), hostIdle];
+  const threeIn = [...waiting, hostResult("ses_c1"), hostSay("Security has reported."), hostIdle, hostResult("ses_c2"), hostSay("Design has reported."), hostIdle, hostResult("ses_c3"), hostSay("The P1 is confirmed. Still waiting on the AI-slop critic.\n\nNO-SHIP"), hostIdle];
+  const allIn = [...threeIn, hostResult("ses_c4")];
+  const finished = [...allIn, hostSay("## Review\n- P1 a.kt:1 the merged tree does not compile\n\nNO-SHIP"), hostIdle];
+
+  assert.deepEqual(backgroundCritics(await mapped(waiting)), { launched: crits, pending: crits }, "2.6's launch text is read as four critics out");
+  assert.deepEqual(pendingBackgroundCritics(await mapped(threeIn)), ["ses_c4"], "a 2.6 result message counts its critic as reported");
+  assert.deepEqual(pendingBackgroundCritics(await mapped(finished)), [], "and with all four in, none is pending");
+  assert.equal(endsWithCriticNotice(await mapped(allIn)), true, "a 2.6 result the review has not answered yet is seen as one");
+  assert.equal(endsWithCriticNotice(await mapped(finished)), false, "and not once the review has answered it (the host's idle marker after it is no message)");
+
+  // What is no critic's report on 2.6.
+  const one = hostLaunch(["ses_c1"]);
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1", "running")])), ["ses_c1"], "a 2.6 result whose state is running is interim");
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<background-result kind="subagent" sessionID="ses_c1">\nx\n</background-result>' }])), ["ses_c1"], "one without a readable state is no report");
+  assert.deepEqual(
+    pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<background-result kind="shell" id="sh_1" sessionID="ses_c1" state="completed" command="sleep 5">\n(no output, exit code 0)\n</background-result>' }])),
+    ["ses_c1"],
+    "a background shell job's result is not a critic's, whatever attributes it carries",
+  );
+  assert.equal(endsWithCriticNotice(await mapped([one, { type: "synthetic", text: '<background-result kind="shell" id="sh_1" state="completed" command="sleep 5">\n(no output, exit code 0)\n</background-result>' }])), false, "nor is it a critic's notice waiting for an answer");
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1", "completed", "risk > 2 paths")])), [], "a > in the description does not hide the state");
+  assert.deepEqual(
+    pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<background-result description="critique" state="completed" sessionID="ses_c1" kind="subagent">\nx\n</background-result>' }])),
+    [],
+    "and the attributes are read in any order",
+  );
+  // A critic sent back to work after its report is out again until its next one.
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1"), one])), ["ses_c1"], "a critic relaunched after a 2.6 result is out again");
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, hostResult("ses_c1"), one, hostResult("ses_c1")])), [], "until it reports again");
+  // 2.3's tag is still read: one host's transcript can hold either.
+  assert.deepEqual(pendingBackgroundCritics(await mapped([one, { type: "synthetic", text: '<subagent sessionID="ses_c1" state="completed">\nx\n</subagent>' }])), [], "2.3's result message is still read");
+
+  // The automatic review: recorded at the idle after the last critic's result.
+  {
+    const h = await makeHarness("unused");
+    const status = h.hooks.tool.review_status;
+    await h.hooks["command.execute.before"]({ command: "mighty-review", sessionID: "h26-parent" }, { parts: [] });
+    await h.tick();
+    for (const id of crits) {
+      await h.hooks["tool.execute.before"]({ sessionID: "child-1", tool: "task" }, { args: {} });
+      await h.hooks["tool.execute.after"]({ sessionID: "child-1", tool: "task", background: true, childSessionID: id });
+    }
+    h.setMessages(await mapped(waiting));
+    await h.childIdle("child-1");
+    const out = await status.execute({}, { sessionID: "h26-parent" });
+    assert.ok(out.includes("still in progress") && out.includes("0/4"), `four critics out on 2.6: the review waits at 0/4: ${out}`);
+    h.setMessages(await mapped(threeIn));
+    await h.childIdle("child-1");
+    assert.ok((await status.execute({}, { sessionID: "h26-parent" })).includes("still in progress"), "a verdict written with one critic still out on 2.6 is not recorded");
+    assert.ok((await status.execute({}, { sessionID: "h26-parent" })).includes("3/4"), "and the progress counts the three results in");
+    h.setMessages(await mapped(allIn));
+    await h.childIdle("child-1");
+    assert.ok((await status.execute({}, { sessionID: "h26-parent" })).includes("still in progress"), "nor at the idle before the review has answered the last result");
+    h.setMessages(await mapped(finished));
+    await h.childIdle("child-1");
+    const done = await status.execute({}, { sessionID: "h26-parent" });
+    assert.ok(done.includes("verdict: NO-SHIP") && done.includes("the merged tree does not compile"), `on 2.6 the review's verdict is recorded once every critic has reported: ${done}`);
+    assert.equal(h.promptCalls.filter((c) => c.id === "child-1").length, 1, "with no nudge into the review on the way");
+    h.hooks.dispose();
+  }
+
+  // The branch review (E1): the same.
+  {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { execFileSync } = await import("node:child_process");
+    const scratch = path.join(os.tmpdir(), "opencode", "reviewer-test");
+    fs.mkdirSync(scratch, { recursive: true });
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "h26-")));
+    const storeDir = fs.mkdtempSync(path.join(scratch, "h26-store-"));
+    let hooks;
+    try {
+      const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+      git("init", "-q");
+      git("config", "user.email", "smoke@example.invalid");
+      git("config", "user.name", "smoke");
+      fs.writeFileSync(path.join(repo, "a.js"), "export const a = 1;\n");
+      git("add", "a.js");
+      git("commit", "-q", "-m", "base");
+      git("branch", "base-x");
+      git("checkout", "-q", "-b", "lane/x");
+      fs.writeFileSync(path.join(repo, "x.js"), "export const x = 2;\n");
+      git("add", "x.js");
+      git("commit", "-q", "-m", "x");
+      let transcript = [];
+      const prompts = [];
+      const client = {
+        v2: true,
+        tui: { showToast: async () => {} },
+        app: { log: async () => {} },
+        session: {
+          get: async ({ path: p }) => ({ data: { id: p.id } }),
+          create: async () => ({ data: { id: "h26-review" } }),
+          update: async () => {},
+          abort: async () => {},
+          promptAsync: async ({ path: p, body }) => prompts.push({ id: p.id, text: body.parts[0].text }),
+          messages: async () => transcript,
+        },
+      };
+      hooks = await plugin({ client, directory: repo, worktree: repo, $: makeShell() }, { idleDebounceMs: 0, updateCheck: false, branchStoreDir: storeDir });
+      const call = () => hooks.tool.review_branch.execute({ repo, base: "base-x", head: "lane/x" }, { sessionID: "orch-h26" });
+      const idle = () => hooks.event({ event: { type: "session.idle", properties: { sessionID: "h26-review" } } });
+      assert.ok((await call()).includes("Branch review started"));
+      transcript = await mapped(threeIn);
+      await idle();
+      assert.ok((await call()).includes("still running"), "a branch review on 2.6 waits for its last critic");
+      transcript = await mapped(finished);
+      await idle();
+      const read = await call();
+      assert.ok(read.includes("verdict: NO-SHIP") && read.includes("the merged tree does not compile"), `and records its verdict once all four have reported: ${read}`);
+      assert.equal(prompts.length, 1, "with no nudge on the way");
+    } finally {
+      await hooks?.dispose();
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+}
+
 console.log("ALL SMOKE TESTS PASSED");
